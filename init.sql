@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS sci_abnormal_prediction (
     confidence FLOAT COMMENT '预测置信度',
     rec_measures VARCHAR(1000) COMMENT '推荐措施',
     recent_time DATETIME COMMENT '状态时间',
+    model_id VARCHAR(100) COMMENT '使用的模型标识',
+    model_version VARCHAR(20) COMMENT '使用的模型版本号',
+    risk_score FLOAT COMMENT '风险评分(1-10)',
     create_time DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     INDEX idx_node_type (node_type),
     INDEX idx_bolt_id (bolt_id),
@@ -124,6 +127,120 @@ CREATE TABLE IF NOT EXISTS sc_training_logs (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='训练日志表';
 
 -- ============================================================
+-- 智能运维增强版：模型注册表
+-- ============================================================
+CREATE TABLE IF NOT EXISTS sci_model_registry (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键',
+    model_id VARCHAR(100) NOT NULL COMMENT '模型标识',
+    model_type VARCHAR(20) COMMENT '模型类型：bolt/flange',
+    node_type VARCHAR(6) COMMENT '节点类型：螺栓/法兰面',
+    node_id VARCHAR(100) COMMENT '节点ID',
+    version VARCHAR(20) COMMENT '版本号',
+    stage VARCHAR(20) DEFAULT 'experiment' COMMENT '版本阶段：experiment/candidate/production/archived/rolled_back',
+    trained_at DATETIME COMMENT '训练时间',
+    data_start DATETIME COMMENT '训练数据起始时间',
+    data_end DATETIME COMMENT '训练数据结束时间',
+    sample_count INT COMMENT '样本量',
+    train_params TEXT COMMENT '关键训练参数JSON',
+    metrics TEXT COMMENT '主要评估指标JSON',
+    baseline_stats TEXT COMMENT '训练基线统计JSON',
+    file_path VARCHAR(500) COMMENT '模型文件路径',
+    file_hash VARCHAR(64) COMMENT '模型文件哈希',
+    status VARCHAR(10) DEFAULT 'inactive' COMMENT '当前状态：active/inactive',
+    description VARCHAR(500) COMMENT '版本描述',
+    create_time DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    INDEX idx_reg_model (model_id),
+    INDEX idx_reg_model_ver (model_id, version),
+    INDEX idx_reg_status (model_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='模型注册表';
+
+-- ============================================================
+-- 智能运维增强版：数据漂移报告表
+-- ============================================================
+CREATE TABLE IF NOT EXISTS sci_drift_report (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键',
+    node_type VARCHAR(6) COMMENT '节点类型',
+    node_id VARCHAR(100) COMMENT '节点ID',
+    window VARCHAR(10) COMMENT '分析窗口：1d/7d/30d',
+    drift_level VARCHAR(10) COMMENT '漂移分级：none/slight/moderate/severe',
+    drift_score FLOAT COMMENT '综合漂移评分',
+    feature_stats TEXT COMMENT '当前窗口特征统计JSON',
+    baseline_stats TEXT COMMENT '基线特征统计JSON',
+    output_drift TEXT COMMENT '输出分布漂移JSON',
+    detail TEXT COMMENT '分项漂移明细JSON',
+    need_retrain INT DEFAULT 0 COMMENT '是否触发重训：0/1',
+    create_time DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    INDEX idx_drift_node (node_type, node_id),
+    INDEX idx_drift_level (drift_level),
+    INDEX idx_drift_time (create_time)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='数据漂移报告表';
+
+-- ============================================================
+-- 智能运维增强版：重训任务表
+-- ============================================================
+CREATE TABLE IF NOT EXISTS sci_retrain_task (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键',
+    model_type VARCHAR(20) COMMENT '模型类型：bolt/flange',
+    node_type VARCHAR(6) COMMENT '节点类型',
+    node_id VARCHAR(100) COMMENT '节点ID',
+    reason VARCHAR(20) COMMENT '触发原因：drift/review/manual',
+    source_ref VARCHAR(100) COMMENT '触发来源引用',
+    priority VARCHAR(10) DEFAULT 'medium' COMMENT '优先级：low/medium/high',
+    status VARCHAR(20) DEFAULT 'pending' COMMENT '状态：pending/processing/done/ignored',
+    detail TEXT COMMENT '详细信息JSON',
+    create_time DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    INDEX idx_retrain_status (status),
+    INDEX idx_retrain_node (node_type, node_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='重训任务表';
+
+-- ============================================================
+-- 智能运维增强版：告警复核任务表
+-- ============================================================
+CREATE TABLE IF NOT EXISTS sci_review_task (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键',
+    prediction_id BIGINT COMMENT '关联预测结果ID',
+    node_type VARCHAR(6) COMMENT '节点类型',
+    node_id VARCHAR(100) COMMENT '节点ID',
+    prediction_time DATETIME COMMENT '对应预测时间',
+    pw_type VARCHAR(10) COMMENT '预测状态',
+    confidence FLOAT COMMENT '置信度',
+    risk_score FLOAT COMMENT '风险分数',
+    diagnosis TEXT COMMENT '诊断摘要',
+    rec_measures VARCHAR(1000) COMMENT '建议动作',
+    status VARCHAR(20) DEFAULT 'pending_review' COMMENT '处理状态：pending_review/acknowledged/inspecting/confirmed_anomaly/confirmed_false_alarm/repaired/closed',
+    reviewer VARCHAR(50) COMMENT '复核人',
+    reviewed_at DATETIME COMMENT '复核时间',
+    conclusion VARCHAR(20) COMMENT '复核结论：true_positive/false_positive/escalated',
+    field_note TEXT COMMENT '现场备注',
+    label_feedback VARCHAR(20) COMMENT '回流标签',
+    create_time DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    INDEX idx_review_status (status),
+    INDEX idx_review_node (node_type, node_id),
+    INDEX idx_review_conclusion (conclusion),
+    INDEX idx_review_pred (prediction_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='告警复核任务表';
+
+-- ============================================================
+-- 智能运维增强版：诊断报告表
+-- ============================================================
+CREATE TABLE IF NOT EXISTS sci_diagnosis_report (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '主键',
+    node_type VARCHAR(6) COMMENT '节点类型',
+    node_id VARCHAR(100) COMMENT '节点ID',
+    prediction_id BIGINT COMMENT '关联预测结果ID',
+    status VARCHAR(10) COMMENT '判定状态',
+    status_code INT COMMENT '状态码',
+    summary_text TEXT COMMENT '面向人的文本摘要',
+    evidence TEXT COMMENT '结构化证据JSON',
+    create_time DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    INDEX idx_diag_node (node_type, node_id),
+    INDEX idx_diag_pred (prediction_id),
+    INDEX idx_diag_time (create_time)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='诊断报告表';
+
+-- ============================================================
 -- 插入示例数据
 -- ============================================================
 
@@ -149,7 +266,7 @@ CREATE PROCEDURE IF NOT EXISTS generate_test_data()
 BEGIN
     DECLARE i INT DEFAULT 0;
     DECLARE base_time DATETIME DEFAULT '2025-04-01 00:00:00';
-    
+
     WHILE i < 100 DO
         INSERT INTO sc_bolt_data (sensor_id, collector_id, splitter_num, position, ptf, create_time)
         VALUES (

@@ -1,0 +1,62 @@
+{
+  "bolt_test1": [
+    {
+      "version": "v1.0.0",
+      "model_id": "bolt_test1",
+      "model_type": "bolt",
+      "created_at": "2026-07-25T00:21:55.322327",
+      "file_path": "trained_models/versions/bolt_test1/v1.0.0/bolt_lstm_test1.pt",
+      "file_hash": "a47749e669db551ee08469da8e2e165d",
+      "metrics": {
+        "val_acc": 0.9
+      },
+      "config": {},
+      "is_active": false,
+      "description": ""
+    },
+    {
+      "version": "v1.0.1",
+      "model_id": "bolt_test1",
+      "model_type": "bolt",
+      "created_at": "2026-07-25T00:21:55.344083",
+      "file_path": "trained_models/versions/bolt_test1/v1.0.1/bolt_lstm_test1_v2.pt",
+      "file_hash": "77adfc9478291cdaf49fb89a9f6d95f8",
+      "metrics": {
+        "val_acc": 0.95
+      },
+      "config": {},
+      "is_active": true,
+      "description": ""
+    }
+  ],
+  "bolt_test2": [
+    {
+      "version": "v1.0.0",
+      "model_id": "bolt_test2",
+      "model_type": "bolt",
+      "created_at": "2026-07-25T00:21:55.382304",
+      "file_path": "trained_models/versions/bolt_test2/v1.0.0/bolt_lstm_test2.pt",
+      "file_hash": "6654c734ccab8f440ff0825eb443dc7f",
+      "metrics": {
+        "val_acc": 0.9
+      },
+      "config": {},
+      "is_active": false,
+      "description": ""
+    },
+    {
+      "version": "v1.0.1",
+      "model_id": "bolt_test2",
+      "model_type": "bolt",
+      "created_at": "2026-07-25T00:21:55.399631",
+      "file_path": "trained_models/versions/bolt_test2/v1.0.1/bolt_lstm_test2_b.pt",
+      "file_hash": "1b267619c4812cc46ee281747884ca50",
+      "metrics": {
+        "val_acc": 0.8
+      },
+      "config": {},
+      "is_active": true,
+      "description": ""
+    }
+  ]
+}
