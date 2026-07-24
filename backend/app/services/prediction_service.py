@@ -11,7 +11,7 @@
 
 使用示例:
     from app.services.prediction_service import PredictionService
-    
+
     service = PredictionService()
     result = service.predict_bolt('B001', data)
 """
@@ -38,9 +38,9 @@ from app.utils.database import (
 class PredictionService:
     """
     预测服务类
-    
+
     封装所有预测相关的业务逻辑。
-    
+
     Attributes:
         preprocessor: 数据预处理器
         feature_engineer: 特征工程师
@@ -49,7 +49,7 @@ class PredictionService:
         bolt_models: 螺栓模型缓存
         flange_models: 法兰面模型缓存
     """
-    
+
     def __init__(self):
         """
         初始化预测服务
@@ -58,44 +58,126 @@ class PredictionService:
         self.feature_engineer = FeatureEngineer()
         self.risk_model = BayesianRiskModel()
         self.prophet = ProphetForecaster()
-        
+
         # 模型缓存
         self.bolt_models: Dict[str, BoltLSTMModel] = {}
         self.flange_models: Dict[str, FlangeAttentionModel] = {}
-        
+
         # 预警策略
         self.strategy = config.get('warning_strategy.strategy_type', 1)
-        
+
         logger.info("预测服务初始化完成")
-    
+
     def get_bolt_model(self, bolt_id: str) -> BoltLSTMModel:
         """
         获取或创建螺栓模型
-        
+
         Args:
             bolt_id: 螺栓ID
-            
+
         Returns:
             BoltLSTMModel: 螺栓预测模型
         """
         if bolt_id not in self.bolt_models:
             self.bolt_models[bolt_id] = BoltLSTMModel.load_or_create(bolt_id)
         return self.bolt_models[bolt_id]
-    
+
     def get_flange_model(self, flange_id: str) -> FlangeAttentionModel:
         """
         获取或创建法兰面模型
-        
+
         Args:
             flange_id: 法兰面ID
-            
+
         Returns:
             FlangeAttentionModel: 法兰面预测模型
         """
         if flange_id not in self.flange_models:
             self.flange_models[flange_id] = FlangeAttentionModel.load_or_create(flange_id)
         return self.flange_models[flange_id]
-    
+
+    def _resolve_model_version(self, model_type: str, node_id: str) -> Tuple[Optional[str], Optional[str]]:
+        """
+        解析本次预测实际使用的模型版本（增强版：模型注册中心追溯）
+
+        Returns:
+            Tuple[model_id, version]，注册中心不可用时返回 (model_id, None)
+        """
+        model_id = f"{model_type}_{node_id}"
+        try:
+            from app.services.model_registry_service import ModelRegistryService
+            active = ModelRegistryService().get_active_version(model_type, node_id)
+            if active:
+                return active.get('model_id', model_id), active.get('version')
+        except Exception as e:
+            logger.debug(f"解析模型版本失败（已降级）: {e}")
+        return model_id, None
+
+    def _post_process_result(
+        self,
+        node_type: str,
+        node_id: str,
+        result: Dict[str, Any],
+        prediction_id: Optional[int] = None,
+        raw_data: Optional[np.ndarray] = None,
+        multi_bolt_data: Optional[List[np.ndarray]] = None,
+        attention_weights: Optional[List[float]] = None
+    ) -> None:
+        """
+        预测后处理（增强版）：生成诊断报告，并对高等级结果创建复核任务。
+
+        任一子步骤失败都不影响主预测链路（全部降级处理）。
+        """
+        status_code = result.get('status_code', 0)
+        confidence = result.get('confidence', 0.0)
+        risk_score = result.get('risk_score', 0.0)
+
+        # 1) 生成诊断报告并挂到结果上
+        try:
+            from app.services.diagnosis_service import DiagnosisService
+            diag = DiagnosisService()
+            if node_type == '螺栓' and raw_data is not None:
+                report = diag.diagnose_bolt(
+                    node_id=node_id, data=raw_data, status_code=status_code,
+                    confidence=confidence, risk_score=risk_score,
+                    prediction_id=prediction_id
+                )
+            elif node_type == '法兰面' and multi_bolt_data is not None:
+                report = diag.diagnose_flange(
+                    node_id=node_id, multi_bolt_data=multi_bolt_data,
+                    status_code=status_code, confidence=confidence,
+                    risk_score=risk_score, attention_weights=attention_weights,
+                    prediction_id=prediction_id
+                )
+            else:
+                report = None
+            if report is not None:
+                result['diagnosis_report'] = report
+                # 用动态文本摘要增强原有 diagnosis 字段
+                result['diagnosis_summary'] = report['summary_text']
+        except Exception as e:
+            logger.warning(f"生成诊断报告失败（已降级）: {e}")
+
+        # 2) 高等级结果创建复核任务
+        try:
+            from app.services.review_service import ReviewService
+            review = ReviewService()
+            if review.should_create_review(status_code):
+                summary = result.get('diagnosis_summary') or result.get('diagnosis', '')
+                task = review.create_review_task(
+                    prediction_id=prediction_id,
+                    node_type=node_type,
+                    node_id=node_id,
+                    pw_type=result.get('status', ''),
+                    confidence=confidence,
+                    risk_score=risk_score,
+                    diagnosis=summary,
+                    rec_measures=', '.join(result.get('recommendations', []))
+                )
+                result['review_task_id'] = task.get('id')
+        except Exception as e:
+            logger.warning(f"创建复核任务失败（已降级）: {e}")
+
     def predict_bolt(
         self,
         bolt_id: str,
@@ -105,57 +187,60 @@ class PredictionService:
     ) -> Dict[str, Any]:
         """
         预测螺栓状态
-        
+
         Args:
             bolt_id: 螺栓ID
             data: 预紧力数据
             timestamps: 时间戳列表
             save_to_db: 是否保存到数据库
-            
+
         Returns:
             Dict: 预测结果
         """
         logger.info(f"开始螺栓预测: {bolt_id}, 数据点数: {len(data)}")
-        
+
         # 数据预处理
         processed = self.preprocessor.process(
-            data, 
+            data,
             remove_anomalies=True,
             normalize=True,
             smooth=True
         )
-        
+
         # 获取模型
         model = self.get_bolt_model(bolt_id)
-        
+
         # 执行预测
         if model.is_trained:
             status_code, confidence, probs = model.predict(
-                processed.data, 
+                processed.data,
                 return_proba=True
             )
         else:
             # 模型未训练，使用规则判断
             status_code, confidence, probs = self._rule_based_prediction(data)
-        
+
         # 获取状态标签
         status = STATUS_LABELS.get(status_code, '未知')
-        
+
         # 风险评估
         risk_assessment = self.risk_model.assess_risk(
-            data, 
+            data,
             lstm_probs=probs,
             lstm_class=status_code
         )
-        
+
         # 应用预警策略
         status_code, status = self._apply_warning_strategy(
             status_code, status, confidence
         )
-        
+
         # 获取推荐措施
         recommendations = model.get_recommendation(status_code, confidence)
-        
+
+        # 记录本次预测使用的模型版本（增强版：模型注册中心追溯）
+        model_id, model_version = self._resolve_model_version('bolt', bolt_id)
+
         result = {
             'bolt_id': bolt_id,
             'status': status,
@@ -165,17 +250,30 @@ class PredictionService:
             'risk_level': risk_assessment.level.value,
             'diagnosis': risk_assessment.diagnosis,
             'recommendations': risk_assessment.recommendations,
-            'recent_time': timestamps[-1] if timestamps else None
+            'recent_time': timestamps[-1] if timestamps else None,
+            'model_id': model_id,
+            'model_version': model_version
         }
-        
+
         # 保存到数据库
+        prediction_id = None
         if save_to_db:
-            self._save_bolt_prediction(bolt_id, result)
-        
+            prediction_id = self._save_bolt_prediction(bolt_id, result)
+        result['prediction_id'] = prediction_id
+
+        # 增强版：生成诊断报告 + 高等级结果创建复核任务
+        self._post_process_result(
+            node_type='螺栓',
+            node_id=bolt_id,
+            result=result,
+            prediction_id=prediction_id,
+            raw_data=data
+        )
+
         logger.info(f"螺栓预测完成: {bolt_id} -> {status}")
-        
+
         return result
-    
+
     def predict_flange(
         self,
         flange_id: str,
@@ -184,17 +282,17 @@ class PredictionService:
     ) -> Dict[str, Any]:
         """
         预测法兰面状态
-        
+
         Args:
             flange_id: 法兰面ID
             multi_bolt_data: 多螺栓数据列表
             save_to_db: 是否保存到数据库
-            
+
         Returns:
             Dict: 预测结果
         """
         logger.info(f"开始法兰面预测: {flange_id}, 螺栓数: {len(multi_bolt_data)}")
-        
+
         # 预处理每个螺栓的数据
         processed_bolts = []
         for bolt_data in multi_bolt_data:
@@ -205,10 +303,10 @@ class PredictionService:
                 smooth=True
             )
             processed_bolts.append(processed.data)
-        
+
         # 获取模型
         model = self.get_flange_model(flange_id)
-        
+
         # 执行预测
         if model.is_trained:
             status_code, confidence, attention = model.predict(
@@ -219,22 +317,25 @@ class PredictionService:
             # 模型未训练，使用聚合策略
             status_code, confidence = self._aggregate_bolt_predictions(multi_bolt_data)
             attention = None
-        
+
         # 获取状态标签
         status = STATUS_LABELS.get(status_code, '未知')
-        
+
         # 风险评估（使用所有螺栓数据）
         all_data = np.concatenate(multi_bolt_data)
         risk_assessment = self.risk_model.assess_risk(all_data, lstm_class=status_code)
-        
+
         # 应用预警策略
         status_code, status = self._apply_warning_strategy(
             status_code, status, confidence
         )
-        
+
         # 获取推荐措施
         recommendations = model.get_recommendation(status_code, confidence)
-        
+
+        # 记录本次预测使用的模型版本（增强版：模型注册中心追溯）
+        model_id, model_version = self._resolve_model_version('flange', flange_id)
+
         result = {
             'flange_id': flange_id,
             'status': status,
@@ -244,17 +345,31 @@ class PredictionService:
             'risk_level': risk_assessment.level.value,
             'attention_weights': attention.tolist() if attention is not None else None,
             'diagnosis': risk_assessment.diagnosis,
-            'recommendations': risk_assessment.recommendations
+            'recommendations': risk_assessment.recommendations,
+            'model_id': model_id,
+            'model_version': model_version
         }
-        
+
         # 保存到数据库
+        prediction_id = None
         if save_to_db:
-            self._save_flange_prediction(flange_id, result)
-        
+            prediction_id = self._save_flange_prediction(flange_id, result)
+        result['prediction_id'] = prediction_id
+
+        # 增强版：生成诊断报告 + 高等级结果创建复核任务
+        self._post_process_result(
+            node_type='法兰面',
+            node_id=flange_id,
+            result=result,
+            prediction_id=prediction_id,
+            multi_bolt_data=multi_bolt_data,
+            attention_weights=result['attention_weights']
+        )
+
         logger.info(f"法兰面预测完成: {flange_id} -> {status}")
-        
+
         return result
-    
+
     def assess_risk(
         self,
         node_id: str,
@@ -263,17 +378,17 @@ class PredictionService:
     ) -> Dict[str, Any]:
         """
         风险评估
-        
+
         Args:
             node_id: 节点ID
             node_type: 节点类型
             data: 预紧力数据
-            
+
         Returns:
             Dict: 风险评估结果
         """
         assessment = self.risk_model.assess_risk(data)
-        
+
         return {
             'node_id': node_id,
             'node_type': node_type,
@@ -284,7 +399,7 @@ class PredictionService:
             'recommendations': assessment.recommendations,
             'confidence': float(assessment.confidence)
         }
-    
+
     def forecast_monthly(
         self,
         node_id: str,
@@ -293,23 +408,23 @@ class PredictionService:
     ) -> Dict[str, Any]:
         """
         月度预测
-        
+
         Args:
             node_id: 节点ID
             node_type: 节点类型
             days: 预测天数
-            
+
         Returns:
             Dict: 预测结果
         """
         logger.info(f"开始月度预测: {node_id}, 类型: {node_type}, 天数: {days}")
-        
+
         # 从数据库获取历史数据
         if node_type == 'bolt':
             historical = self._get_bolt_history(node_id)
         else:
             historical = self._get_flange_history(node_id)
-        
+
         if historical is None or len(historical['data']) < 10:
             logger.warning(f"历史数据不足: {node_id}")
             return {
@@ -322,28 +437,28 @@ class PredictionService:
                 'forecast_dates': [],
                 'forecast_values': []
             }
-        
+
         # 执行预测
         result = self.prophet.predict_status(
             historical_data=historical['data'],
             historical_timestamps=historical['timestamps'],
             days=days
         )
-        
+
         # 保存到数据库
         self._save_monthly_prediction(node_id, node_type, result)
-        
+
         return result
-    
+
     def batch_predict_from_db(self, node_type: str) -> None:
         """
         从数据库批量读取数据并预测
-        
+
         Args:
             node_type: 节点类型 (bolt/flange)
         """
         logger.info(f"开始批量预测: {node_type}")
-        
+
         try:
             if node_type == 'bolt':
                 self._batch_predict_bolts()
@@ -353,11 +468,11 @@ class PredictionService:
                 logger.error(f"未知节点类型: {node_type}")
         except Exception as e:
             logger.error(f"批量预测失败: {e}")
-    
+
     def _batch_predict_bolts(self) -> None:
         """批量预测螺栓"""
         from sqlalchemy import text
-        
+
         with get_db() as db:
             # 获取所有螺栓的最近100条数据
             query = text("""
@@ -373,10 +488,10 @@ class PredictionService:
                 WHERE sensor_rank <= 100
                 ORDER BY sensor_id, create_time DESC
             """)
-            
+
             result = db.execute(query)
             rows = result.fetchall()
-        
+
         # 按螺栓分组
         bolt_data = {}
         for row in rows:
@@ -385,7 +500,7 @@ class PredictionService:
                 bolt_data[sensor_id] = {'data': [], 'timestamps': []}
             bolt_data[sensor_id]['data'].append(row.ptf)
             bolt_data[sensor_id]['timestamps'].append(row.create_time)
-        
+
         # 逐个预测
         for bolt_id, data_dict in bolt_data.items():
             try:
@@ -397,13 +512,13 @@ class PredictionService:
                 )
             except Exception as e:
                 logger.error(f"螺栓 {bolt_id} 预测失败: {e}")
-        
+
         logger.info(f"批量螺栓预测完成，共 {len(bolt_data)} 个")
-    
+
     def _batch_predict_flanges(self) -> None:
         """批量预测法兰面"""
         from sqlalchemy import text
-        
+
         with get_db() as db:
             # 获取所有法兰面ID
             query = text("""
@@ -412,15 +527,15 @@ class PredictionService:
             """)
             result = db.execute(query)
             flange_ids = [row.flange_id for row in result.fetchall()]
-        
+
         for flange_id in flange_ids:
             try:
                 # 获取法兰面数据
                 flange_data = get_flange_recent_data(flange_id)
-                
+
                 if not flange_data:
                     continue
-                
+
                 # 按螺栓分组
                 bolt_series = {}
                 for row in flange_data:
@@ -428,9 +543,9 @@ class PredictionService:
                     if sensor_id not in bolt_series:
                         bolt_series[sensor_id] = []
                     bolt_series[sensor_id].append(row.ptf)
-                
+
                 multi_bolt_data = [np.array(v) for v in bolt_series.values()]
-                
+
                 self.predict_flange(
                     flange_id=flange_id,
                     multi_bolt_data=multi_bolt_data,
@@ -438,11 +553,11 @@ class PredictionService:
                 )
             except Exception as e:
                 logger.error(f"法兰面 {flange_id} 预测失败: {e}")
-        
+
         logger.info(f"批量法兰面预测完成，共 {len(flange_ids)} 个")
-    
+
     def _rule_based_prediction(
-        self, 
+        self,
         data: np.ndarray
     ) -> Tuple[int, float, Optional[np.ndarray]]:
         """
@@ -451,10 +566,10 @@ class PredictionService:
         thresholds = config.get('risk_assessment.preload_thresholds', {})
         min_normal = thresholds.get('min_normal', 400)
         max_normal = thresholds.get('max_normal', 800)
-        
+
         mean_val = np.mean(data)
         std_val = np.std(data)
-        
+
         # 简单规则判断
         if mean_val < min_normal * 0.5 or mean_val > max_normal * 1.5:
             return 4, 0.8, None  # 故障
@@ -466,9 +581,9 @@ class PredictionService:
             return 1, 0.6, None  # 关注预警
         else:
             return 0, 0.9, None  # 正常
-    
+
     def _aggregate_bolt_predictions(
-        self, 
+        self,
         multi_bolt_data: List[np.ndarray]
     ) -> Tuple[int, float]:
         """
@@ -478,13 +593,13 @@ class PredictionService:
         for bolt_data in multi_bolt_data:
             status, conf, _ = self._rule_based_prediction(bolt_data)
             statuses.append(status)
-        
+
         # 取最严重的状态
         max_status = max(statuses)
         confidence = 0.7
-        
+
         return max_status, confidence
-    
+
     def _apply_warning_strategy(
         self,
         status_code: int,
@@ -496,7 +611,7 @@ class PredictionService:
         """
         strategy_config = config.get('warning_strategy', {})
         strategy_type = strategy_config.get('strategy_type', 1)
-        
+
         if strategy_type == 1:
             # 策略一：应报尽报
             threshold = strategy_config.get('strategy_1', {}).get('confidence_threshold', 0.7)
@@ -514,11 +629,11 @@ class PredictionService:
             else:
                 # 置信度不足，仅报告正常
                 return 0, '正常'
-    
+
     def _get_bolt_history(self, bolt_id: str) -> Optional[Dict]:
         """获取螺栓历史数据"""
         from sqlalchemy import text
-        
+
         with get_db() as db:
             query = text("""
                 SELECT create_time, ptf
@@ -529,19 +644,19 @@ class PredictionService:
             """)
             result = db.execute(query, {'sensor_id': bolt_id})
             rows = result.fetchall()
-        
+
         if not rows:
             return None
-        
+
         return {
             'data': np.array([r.ptf for r in rows]),
             'timestamps': np.array([r.create_time for r in rows])
         }
-    
+
     def _get_flange_history(self, flange_id: str) -> Optional[Dict]:
         """获取法兰面历史数据"""
         from sqlalchemy import text
-        
+
         with get_db() as db:
             query = text("""
                 SELECT create_time, AVG(ptf) as avg_ptf
@@ -553,56 +668,74 @@ class PredictionService:
             """)
             result = db.execute(query, {'flange_id': flange_id})
             rows = result.fetchall()
-        
+
         if not rows:
             return None
-        
+
         return {
             'data': np.array([r.avg_ptf for r in rows]),
             'timestamps': np.array([r.create_time for r in rows])
         }
-    
-    def _save_bolt_prediction(self, bolt_id: str, result: Dict) -> None:
-        """保存螺栓预测结果到数据库"""
+
+    def _save_bolt_prediction(self, bolt_id: str, result: Dict) -> Optional[int]:
+        """保存螺栓预测结果到数据库，返回预测记录ID"""
         try:
             with get_db() as db:
+                if db is None:
+                    return None
                 prediction = AbnormalPrediction(
-                    bolt_id=int(bolt_id) if bolt_id.isdigit() else None,
+                    bolt_id=int(bolt_id) if str(bolt_id).isdigit() else None,
                     node_type='螺栓',
                     year_month=datetime.now().strftime('%Y%m'),
                     pw_type=result['status'],
                     confidence=result['confidence'],
+                    risk_score=result.get('risk_score'),
+                    model_id=result.get('model_id'),
+                    model_version=result.get('model_version'),
                     rec_measures=', '.join(result['recommendations']),
                     recent_time=result.get('recent_time'),
                     create_time=datetime.now()
                 )
                 db.add(prediction)
+                db.flush()
+                pred_id = prediction.id
                 db.commit()
+                return pred_id
         except Exception as e:
             logger.error(f"保存螺栓预测失败: {e}")
-    
-    def _save_flange_prediction(self, flange_id: str, result: Dict) -> None:
-        """保存法兰面预测结果到数据库"""
+            return None
+
+    def _save_flange_prediction(self, flange_id: str, result: Dict) -> Optional[int]:
+        """保存法兰面预测结果到数据库，返回预测记录ID"""
         try:
             with get_db() as db:
+                if db is None:
+                    return None
                 prediction = AbnormalPrediction(
                     flm_id=flange_id,
                     node_type='法兰面',
                     year_month=datetime.now().strftime('%Y%m'),
                     pw_type=result['status'],
                     confidence=result['confidence'],
+                    risk_score=result.get('risk_score'),
+                    model_id=result.get('model_id'),
+                    model_version=result.get('model_version'),
                     rec_measures=', '.join(result['recommendations']),
                     create_time=datetime.now()
                 )
                 db.add(prediction)
+                db.flush()
+                pred_id = prediction.id
                 db.commit()
+                return pred_id
         except Exception as e:
             logger.error(f"保存法兰面预测失败: {e}")
-    
+            return None
+
     def _save_monthly_prediction(
-        self, 
-        node_id: str, 
-        node_type: str, 
+        self,
+        node_id: str,
+        node_type: str,
         result: Dict
     ) -> None:
         """保存月度预测结果"""
