@@ -204,44 +204,56 @@ class BayesianRiskModel:
     def calculate_extreme_score(self, data: np.ndarray) -> float:
         """
         计算极值评分
-        
+
         Args:
             data: 预紧力数据
-            
+
         Returns:
             float: 极值评分 (0-1, 越大越安全)
         """
         min_val = np.min(data)
         max_val = np.max(data)
-        
+        mean_val = np.mean(data)
+
         min_normal = self.thresholds['min_normal']
         max_normal = self.thresholds['max_normal']
         critical_dev = self.thresholds['critical_deviation']
-        
+
         # 临界阈值
         critical_min = min_normal * (1 - critical_dev)
         critical_max = max_normal * (1 + critical_dev)
-        
+
         score = 1.0
-        
+
+        # 均值整体偏离临界值（比单个极值更严重）
+        if mean_val < critical_min:
+            score -= 0.6
+        elif mean_val < min_normal:
+            score -= 0.3
+
+        if mean_val > critical_max:
+            score -= 0.6
+        elif mean_val > max_normal:
+            score -= 0.3
+
         # 检查是否有极端低值
         if min_val < critical_min:
-            score -= 0.5
+            score -= 0.3
         elif min_val < min_normal:
-            score -= 0.2
-        
+            score -= 0.1
+
         # 检查是否有极端高值
         if max_val > critical_max:
-            score -= 0.5
+            score -= 0.3
         elif max_val > max_normal:
-            score -= 0.2
-        
+            score -= 0.1
+
         # 检查是否有骤降（可能断裂）
         if len(data) > 1:
             changes = np.diff(data)
             if np.any(changes < -np.mean(data) * 0.5):
                 score -= 0.3
-        
+
         return max(0, score)
     
     def calculate_lstm_score(self, lstm_probs: Optional[np.ndarray]) -> float:
@@ -286,7 +298,13 @@ class BayesianRiskModel:
         trend_score = self.calculate_trend_score(data)
         extreme_score = self.calculate_extreme_score(data)
         lstm_score = self.calculate_lstm_score(lstm_probs)
-        
+
+        # 当均值严重偏离正常范围时，波动率/趋势的"稳定"不应拉高评分
+        if deviation_score < 0.1:
+            stability_discount = 0.3
+            volatility_score *= stability_discount
+            trend_score *= stability_discount
+
         # 加权融合
         weighted_score = (
             self.prior_weights['mean_deviation'] * deviation_score +
