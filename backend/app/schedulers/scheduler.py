@@ -10,7 +10,7 @@
 
 使用示例:
     from app.schedulers.scheduler import TaskScheduler
-    
+
     scheduler = TaskScheduler()
     scheduler.start()
 """
@@ -29,22 +29,22 @@ from app.utils.config import config
 class TaskScheduler:
     """
     任务调度器类
-    
+
     管理所有定时任务的调度和执行。
-    
+
     Attributes:
         scheduler: APScheduler调度器实例
         config: 调度器配置
         is_running: 调度器是否正在运行
     """
-    
+
     def __init__(self):
         """
         初始化任务调度器
         """
         self.config = config.get('scheduler', {})
         self.is_running = False
-        
+
         # 配置作业存储和执行器
         jobstores = {
             'default': MemoryJobStore()
@@ -56,15 +56,15 @@ class TaskScheduler:
             'coalesce': True,  # 合并多个排队的作业
             'max_instances': 1  # 同一作业最多同时运行一个实例
         }
-        
+
         self.scheduler = BackgroundScheduler(
             jobstores=jobstores,
             executors=executors,
             job_defaults=job_defaults
         )
-        
+
         logger.info("任务调度器初始化完成")
-    
+
     def start(self) -> None:
         """
         启动调度器
@@ -72,20 +72,20 @@ class TaskScheduler:
         if not self.config.get('enabled', True):
             logger.info("调度器已禁用")
             return
-        
+
         if self.is_running:
             logger.warning("调度器已在运行中")
             return
-        
+
         # 添加任务
         self._add_jobs()
-        
+
         # 启动调度器
         self.scheduler.start()
         self.is_running = True
-        
+
         logger.info("任务调度器已启动")
-    
+
     def stop(self) -> None:
         """
         停止调度器
@@ -94,7 +94,7 @@ class TaskScheduler:
             self.scheduler.shutdown(wait=False)
             self.is_running = False
             logger.info("任务调度器已停止")
-    
+
     def _add_jobs(self) -> None:
         """
         添加定时任务
@@ -111,7 +111,7 @@ class TaskScheduler:
                 replace_existing=True
             )
             logger.info(f"训练任务已添加: {cron}")
-        
+
         # 预测任务
         prediction_config = self.config.get('prediction_job', {})
         if prediction_config.get('enabled', True):
@@ -124,7 +124,7 @@ class TaskScheduler:
                 replace_existing=True
             )
             logger.info(f"预测任务已添加: {cron}")
-        
+
         # 月度预测任务
         monthly_config = self.config.get('monthly_prediction_job', {})
         if monthly_config.get('enabled', True):
@@ -137,68 +137,81 @@ class TaskScheduler:
                 replace_existing=True
             )
             logger.info(f"月度预测任务已添加: {cron}")
-    
+
+        # 数据漂移监控任务
+        drift_config = config.get('drift_monitor', {})
+        if drift_config.get('enabled', True):
+            cron = drift_config.get('cron', '0 */6 * * *')
+            self.scheduler.add_job(
+                self._drift_monitor_job,
+                CronTrigger.from_crontab(cron),
+                id='drift_monitor_job',
+                name='数据漂移监控任务',
+                replace_existing=True
+            )
+            logger.info(f"漂移监控任务已添加: {cron}")
+
     def _training_job(self) -> None:
         """
         模型训练任务
         """
         logger.info("开始执行模型训练任务")
-        
+
         try:
             from app.services.training_service import TrainingService
-            
+
             service = TrainingService()
-            
+
             # 训练螺栓模型
             bolt_result = service.train_model('bolt', force_retrain=False)
             logger.info(f"螺栓模型训练完成: {bolt_result.get('message')}")
-            
+
             # 训练法兰面模型
             flange_result = service.train_model('flange', force_retrain=False)
             logger.info(f"法兰面模型训练完成: {flange_result.get('message')}")
-            
+
         except Exception as e:
             logger.error(f"模型训练任务失败: {e}")
-    
+
     def _prediction_job(self) -> None:
         """
         预测任务
         """
         logger.info("开始执行预测任务")
-        
+
         try:
             from app.services.prediction_service import PredictionService
-            
+
             service = PredictionService()
-            
+
             # 批量预测螺栓
             service.batch_predict_from_db('bolt')
-            
+
             # 批量预测法兰面
             service.batch_predict_from_db('flange')
-            
+
             logger.info("预测任务执行完成")
-            
+
         except Exception as e:
             logger.error(f"预测任务失败: {e}")
-    
+
     def _monthly_prediction_job(self) -> None:
         """
         月度预测任务
         """
         logger.info("开始执行月度预测任务")
-        
+
         try:
             from app.services.prediction_service import PredictionService
             from app.services.training_service import TrainingService
-            
+
             prediction_service = PredictionService()
             training_service = TrainingService()
-            
+
             # 获取所有节点
             bolt_ids = training_service._get_all_bolt_ids()
             flange_ids = training_service._get_all_flange_ids()
-            
+
             # 预测所有螺栓
             for bolt_id in bolt_ids:
                 try:
@@ -209,7 +222,7 @@ class TaskScheduler:
                     )
                 except Exception as e:
                     logger.error(f"螺栓 {bolt_id} 月度预测失败: {e}")
-            
+
             # 预测所有法兰面
             for flange_id in flange_ids:
                 try:
@@ -220,12 +233,32 @@ class TaskScheduler:
                     )
                 except Exception as e:
                     logger.error(f"法兰面 {flange_id} 月度预测失败: {e}")
-            
+
             logger.info("月度预测任务执行完成")
-            
+
         except Exception as e:
             logger.error(f"月度预测任务失败: {e}")
-    
+
+    def _drift_monitor_job(self) -> None:
+        """
+        数据漂移监控任务
+        """
+        logger.info("开始执行数据漂移监控任务")
+
+        try:
+            from app.services.drift_monitor_service import DriftMonitorService
+
+            service = DriftMonitorService()
+            result = service.run_all_checks()
+
+            logger.info(f"漂移监控任务完成: 检查螺栓{result.get('bolts_checked', 0)}, "
+                       f"法兰面{result.get('flanges_checked', 0)}, "
+                       f"检测到漂移{result.get('drift_detected', 0)}, "
+                       f"触发重训{result.get('retrain_triggered', 0)}")
+
+        except Exception as e:
+            logger.error(f"漂移监控任务失败: {e}")
+
     def get_jobs(self) -> list:
         """
         获取所有任务列表
@@ -239,7 +272,7 @@ class TaskScheduler:
                 'trigger': str(job.trigger)
             })
         return jobs
-    
+
     def run_job_now(self, job_id: str) -> bool:
         """
         立即执行指定任务

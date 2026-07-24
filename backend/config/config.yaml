@@ -31,7 +31,7 @@ model:
     dropout_rate: 0.2         # Dropout率
     dense_units: 32           # 全连接层单元数
     output_classes: 5         # 输出类别数
-    
+
   # 法兰面注意力模型参数
   flange_attention:
     max_bolts: 20             # 最大螺栓数
@@ -47,7 +47,7 @@ model:
     learning_rate: 0.001
     early_stopping_patience: 10
     validation_split: 0.2
-    
+
   # 模型保存路径
   save_path: "./trained_models"
 
@@ -58,12 +58,12 @@ preprocessing:
     contamination: 0.1        # 异常比例
     n_estimators: 100         # 树数量
     random_state: 42
-    
+
   # 卡尔曼滤波参数
   kalman_filter:
     process_noise: 0.01
     measurement_noise: 0.1
-    
+
   # 标准化配置
   normalization:
     method: "minmax"          # minmax 或 zscore
@@ -72,12 +72,12 @@ preprocessing:
 warning_strategy:
   # 策略类型: 1=应报尽报, 2=精准报警
   strategy_type: 1
-  
+
   # 策略一: 应报尽报
   strategy_1:
     false_positive_threshold: 0.05    # 误报率阈值
     confidence_threshold: 0.7         # 置信度阈值
-    
+
   # 策略二: 精准报警
   strategy_2:
     false_negative_threshold: 0.10    # 漏报率阈值
@@ -89,7 +89,7 @@ risk_assessment:
   high_risk_threshold: 3      # 1-3分为高风险
   medium_risk_threshold: 7    # 4-7分为中风险
   # 8-10分为低风险
-  
+
   # 预紧力阈值 (可由模型动态调整)
   preload_thresholds:
     min_normal: 400           # 正常最小值
@@ -100,17 +100,17 @@ risk_assessment:
 # 定时任务配置
 scheduler:
   enabled: true
-  
+
   # 模型训练任务
   training_job:
     enabled: true
     cron: "0 2 * * 0"         # 每周日凌晨2点
-    
+
   # 预测任务
   prediction_job:
     enabled: true
     cron: "*/30 * * * *"      # 每30分钟执行一次
-    
+
   # 月度预测任务
   monthly_prediction_job:
     enabled: true
@@ -156,3 +156,71 @@ llm:
 model_version:
   max_versions: 10            # 每个模型最大保留版本数
   auto_cleanup: true          # 是否自动清理旧版本
+
+# 模型注册中心配置
+model_registry:
+  auto_register: true         # 训练完成后自动登记
+  auto_activate_best: true    # 指标更好时自动设为候选版本
+  promotion_threshold:
+    accuracy_improvement: 0.02  # 准确率提升超过2%才自动提升
+  version_prefix:
+    bolt: "bolt_v"
+    flange: "flange_v"
+
+# 数据漂移监控配置
+drift_monitor:
+  enabled: true
+  check_windows: [1, 7, 30]   # 监控窗口天数
+  cron: "0 */6 * * *"         # 每6小时执行一次漂移检测
+
+  # 漂移分级阈值 (PSI - Population Stability Index)
+  thresholds:
+    none: 0.1                 # PSI < 0.1: 无明显变化
+    mild: 0.2                 # 0.1 <= PSI < 0.2: 轻微变化
+    moderate: 0.25            # 0.2 <= PSI < 0.25: 明显变化
+    severe: 0.25              # PSI >= 0.25: 严重变化
+
+  # 自动触发重训阈值
+  auto_retrain:
+    enabled: true
+    min_drift_level: "moderate"  # 达到明显变化时触发
+    cool_down_hours: 24          # 重训冷却时间（小时）
+
+  # 预测输出漂移检测
+  prediction_drift:
+    warning_spike_threshold: 3.0  # 预警数量突增倍数
+    confidence_drop_threshold: 0.15  # 置信度下降阈值
+
+# 告警复核闭环配置
+review_workflow:
+  enabled: true
+  # 自动创建复核任务的预警等级阈值 (2=检查级, 3=紧急级, 4=故障)
+  auto_create_threshold: 2
+  # 状态流转配置
+  status_flow:
+    pending: ["accepted", "closed"]
+    accepted: ["on_site_inspection", "closed"]
+    on_site_inspection: ["confirmed_anomaly", "confirmed_false_positive", "closed"]
+    confirmed_anomaly: ["maintenance_completed", "closed"]
+    confirmed_false_positive: ["closed"]
+    maintenance_completed: ["closed"]
+  # 数据回流配置
+  data_feedback:
+    enabled: true
+    label_mapping:
+      true_anomaly: "anomaly"
+      false_positive: "normal"
+      severe: "critical"
+      missed: "anomaly"
+
+# 诊断报告配置
+diagnostic_report:
+  enabled: true
+  bolt_analysis:
+    recent_points: 100        # 分析最近N条数据
+    hours_24h: 24             # 24小时窗口
+    slope_window: 10          # 斜率计算窗口
+    volatility_window: 20     # 波动率计算窗口
+  flange_analysis:
+    top_risk_bolts: 3         # 展示风险最高的螺栓数
+    imbalance_threshold: 0.15 # 不均衡阈值
